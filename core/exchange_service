@@ -1,0 +1,269 @@
+import json
+import shutil
+import uuid
+from pathlib import Path
+from datetime import datetime, timezone
+
+from core.exchange import ExchangeStore, sha256_file, utc_now
+from storage.object_store import ObjectStore
+
+
+class ExchangeService:
+    def __init__(self, db, local_objects: Path, device_id: str):
+        self.db = db
+        self.local_objects = Path(local_objects)
+        self.device_id = device_id
+        self.local_store = ObjectStore(local_objects)
+
+    def publish_all(self, exchange_path: Path, source_path: Path, share_name: str | None = None) -> dict:
+        exchange = ExchangeStore(exchange_path)
+        manifest = exchange._read_manifest()
+        exchange.register_device(self.device_id, "Рабочее место")
+        selected_root = str(Path(source_path).expanduser().resolve())
+        share_name = (share_name or Path(selected_root).name).strip()
+        if not share_name:
+            raise ValueError("Имя общей папки не может быть пустым")
+        shared_root_id = str(uuid.uuid5(
+            uuid.NAMESPACE_URL, f"syncbackup:{manifest['exchange_id']}:{share_name.casefold()}"
+        ))
+        rows = self.db.fetchall("""
+            SELECT v.version_id, v.object_hash, v.size, v.created_at,
+                   f.root_id, f.relative_path, r.source_path
+            FROM file_versions v
+            JOIN files f ON f.file_id = v.file_id
+            JOIN sync_roots r ON r.root_id = f.root_id
+            LEFT JOIN exchange_publications p ON p.version_id = v.version_id
+            WHERE p.version_id IS NULL AND r.source_path = ?
+            ORDER BY v.created_at, v.version_id
+        """, (selected_root,))
+        if not rows:
+            known_root = self.db.fetchone(
+                "SELECT root_id FROM sync_roots WHERE source_path = ?", (selected_root,)
+            )
+            if not known_root:
+                raise ValueError(
+                    f"Каталог не найден среди резервных корней: {selected_root}. "
+                    "Сначала выполните backup для этого каталога."
+                )
+        published = 0
+        conflicts_detected = 0
+        skipped = 0
+        for row in rows:
+            object_path = self.local_store.path_for(row["object_hash"])
+            if not object_path.is_file() or sha256_file(object_path) != row["object_hash"]:
+                raise RuntimeError(f"Локальный объект отсутствует или повреждён: {row['object_hash']}")
+            event_id = str(uuid.uuid5(uuid.NAMESPACE_URL, "syncbackup:" + row["version_id"]))
+            head = self.db.fetchone("""
+                SELECT head_version_id FROM exchange_file_heads
+                WHERE exchange_id = ? AND shared_root_id = ? AND relative_path = ?
+            """, (manifest["exchange_id"], shared_root_id, row["relative_path"]))
+            event = {
+                "event_id": event_id,
+                "device_id": self.device_id,
+                "version_id": row["version_id"],
+                "root_id": row["root_id"],
+                "source_path": row["source_path"],
+                "relative_path": row["relative_path"],
+                "object_hash": row["object_hash"],
+                "size": row["size"],
+                "created_at": row["created_at"],
+                "shared_root_id": shared_root_id,
+                "share_name": share_name,
+                "base_revision": head["head_version_id"] if head else None,
+            }
+            record = exchange.publish(event, object_path)
+            with self.db.transaction() as connection:
+                connection.execute("""
+                    INSERT OR IGNORE INTO exchange_publications
+                    (version_id, event_id, sequence, exchange_id, published_at)
+                    VALUES (?, ?, ?, ?, ?)
+                """, (row["version_id"], event_id, record["sequence"],
+                      manifest["exchange_id"], utc_now()))
+            with self.db.transaction() as connection:
+                connection.execute("""
+                    INSERT INTO exchange_file_heads
+                    (exchange_id, shared_root_id, relative_path, head_version_id,
+                     head_sequence, head_device_id, object_hash, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(exchange_id, shared_root_id, relative_path) DO UPDATE SET
+                        head_version_id = excluded.head_version_id,
+                        head_sequence = excluded.head_sequence,
+                        head_device_id = excluded.head_device_id,
+                        object_hash = excluded.object_hash,
+                        updated_at = excluded.updated_at
+                """, (manifest["exchange_id"], shared_root_id, row["relative_path"],
+                      record["version_id"], record["sequence"], self.device_id,
+                      row["object_hash"], utc_now()))
+                if record.get("conflict"):
+                    conflicts_detected += 1
+                    connection.execute("""
+                        INSERT OR IGNORE INTO sync_conflicts
+                        (conflict_id, exchange_id, shared_root_id, relative_path,
+                         base_revision, incoming_version_id, current_head_version_id,
+                         incoming_device_id, current_device_id, sequence, status, detected_at)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?)
+                    """, (str(uuid.uuid4()), manifest["exchange_id"], shared_root_id,
+                          row["relative_path"], record.get("base_revision"),
+                          record["version_id"], record.get("conflict_with"),
+                          self.device_id, record.get("conflict_device_id"),
+                          record["sequence"], utc_now()))
+            published += 1
+        return {"published": published, "already_published": skipped,
+                "conflicts_detected": conflicts_detected, "exchange_id": manifest["exchange_id"]}
+
+    def pull(self, exchange_path: Path) -> dict:
+        exchange = ExchangeStore(exchange_path)
+        exchange_id = exchange.exchange_id
+        cursor = self.db.fetchone(
+            "SELECT last_sequence FROM exchange_cursors WHERE exchange_id = ?", (exchange_id,)
+        )
+        last_sequence = int(cursor["last_sequence"]) if cursor else 0
+        events = exchange.events_after(last_sequence)
+        imported = 0
+        for event in events:
+            if event["device_id"] == self.device_id:
+                # События собственного устройства уже представлены локальными версиями.
+                last_sequence = int(event["sequence"])
+                continue
+            digest = event["object_hash"]
+            source = exchange.object_path(digest)
+            if not source.is_file() or source.stat().st_size != int(event["size"]) or sha256_file(source) != digest:
+                raise RuntimeError(f"Объект события {event['sequence']} отсутствует или повреждён")
+            destination = self.local_store.path_for(digest)
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            if not destination.exists():
+                temp = destination.with_name(destination.name + ".incoming")
+                try:
+                    shutil.copy2(source, temp)
+                    if sha256_file(temp) != digest:
+                        raise RuntimeError(f"Ошибка проверки принятого объекта: {digest}")
+                    temp.replace(destination)
+                finally:
+                    if temp.exists():
+                        temp.unlink()
+
+            # Удалённая версия хранится в отдельном логическом корне, исходные
+            # рабочие файлы автоматически не перезаписываются.
+            remote_root = f"exchange://{event['device_id']}/{event['root_id']}"
+            now = utc_now()
+            # Удалённое устройство должно существовать в локальной таблице devices:
+            # file_versions.device_id имеет внешний ключ на devices.device_id.
+            device_record_path = exchange.devices_dir / f"{event['device_id']}.json"
+            remote_name = "Удалённое рабочее место"
+            if device_record_path.is_file():
+                try:
+                    remote_record = json.loads(device_record_path.read_text(encoding="utf-8"))
+                    remote_name = remote_record.get("name") or remote_name
+                except (OSError, json.JSONDecodeError):
+                    raise RuntimeError(
+                        f"Запись удалённого устройства повреждена: {device_record_path.name}"
+                    )
+            with self.db.transaction() as connection:
+                connection.execute(
+                    "INSERT OR IGNORE INTO devices(device_id, name, created_at) VALUES (?, ?, ?)",
+                    (event["device_id"], remote_name, now)
+                )
+                root = connection.execute(
+                    "SELECT root_id FROM sync_roots WHERE source_path = ?", (remote_root,)
+                ).fetchone()
+                if root:
+                    root_id = root["root_id"]
+                else:
+                    root_id = str(uuid.uuid5(uuid.NAMESPACE_URL, remote_root))
+                    connection.execute(
+                        "INSERT INTO sync_roots(root_id, source_path, created_at) VALUES (?, ?, ?)",
+                        (root_id, remote_root, now)
+                    )
+                file_row = connection.execute(
+                    "SELECT file_id FROM files WHERE root_id = ? AND relative_path = ?",
+                    (root_id, event["relative_path"])
+                ).fetchone()
+                if file_row:
+                    file_id = file_row["file_id"]
+                else:
+                    file_id = str(uuid.uuid5(uuid.NAMESPACE_URL,
+                                             remote_root + "/" + event["relative_path"]))
+                    connection.execute(
+                        "INSERT INTO files(file_id, root_id, relative_path, created_at) VALUES (?, ?, ?, ?)",
+                        (file_id, root_id, event["relative_path"], now)
+                    )
+                connection.execute(
+                    "INSERT OR IGNORE INTO objects(sha256, size, storage_path, created_at) VALUES (?, ?, ?, ?)",
+                    (digest, int(event["size"]), str(destination), now)
+                )
+                connection.execute("""
+                    INSERT OR IGNORE INTO file_versions
+                    (version_id, file_id, object_hash, device_id, size, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                """, (event["version_id"], file_id, digest, event["device_id"],
+                      int(event["size"]), event["created_at"]))
+                shared_root_id = event.get("shared_root_id")
+                if shared_root_id:
+                    connection.execute("""
+                        INSERT INTO exchange_file_heads
+                        (exchange_id, shared_root_id, relative_path, head_version_id,
+                         head_sequence, head_device_id, object_hash, updated_at)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(exchange_id, shared_root_id, relative_path) DO UPDATE SET
+                            head_version_id = excluded.head_version_id,
+                            head_sequence = excluded.head_sequence,
+                            head_device_id = excluded.head_device_id,
+                            object_hash = excluded.object_hash,
+                            updated_at = excluded.updated_at
+                        WHERE excluded.head_sequence > exchange_file_heads.head_sequence
+                    """, (exchange_id, shared_root_id, event["relative_path"],
+                          event["version_id"], int(event["sequence"]), event["device_id"],
+                          digest, now))
+                if event.get("conflict"):
+                    connection.execute("""
+                        INSERT OR IGNORE INTO sync_conflicts
+                        (conflict_id, exchange_id, shared_root_id, relative_path,
+                         base_revision, incoming_version_id, current_head_version_id,
+                         incoming_device_id, current_device_id, sequence, status, detected_at)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?)
+                    """, (str(uuid.uuid5(uuid.NAMESPACE_URL,
+                                         f"{exchange_id}:{event['event_id']}:conflict")),
+                          exchange_id, shared_root_id or "legacy", event["relative_path"],
+                          event.get("base_revision"), event["version_id"],
+                          event.get("conflict_with"), event["device_id"],
+                          event.get("conflict_device_id"), int(event["sequence"]), now))
+            imported += 1
+            last_sequence = int(event["sequence"])
+
+        with self.db.transaction() as connection:
+            connection.execute("""
+                INSERT INTO exchange_cursors(exchange_id, last_sequence, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(exchange_id) DO UPDATE SET
+                    last_sequence = excluded.last_sequence, updated_at = excluded.updated_at
+            """, (exchange_id, last_sequence, utc_now()))
+        return {"received_events": len(events), "imported_versions": imported,
+                "last_sequence": last_sequence, "exchange_id": exchange_id}
+
+    def status(self, exchange_path: Path) -> dict:
+        exchange = ExchangeStore(exchange_path)
+        manifest = exchange._read_manifest()
+        cursor = self.db.fetchone(
+            "SELECT last_sequence FROM exchange_cursors WHERE exchange_id = ?",
+            (manifest["exchange_id"],)
+        )
+        local_cursor = int(cursor["last_sequence"]) if cursor else 0
+        return {
+            "exchange_id": manifest["exchange_id"],
+            "next_sequence": manifest["next_sequence"],
+            "last_pulled_sequence": local_cursor,
+            "pending_events": max(0, int(manifest["next_sequence"]) - 1 - local_cursor),
+        }
+
+
+    def conflicts(self, exchange_path: Path, include_resolved: bool = False) -> list[dict]:
+        exchange_id = ExchangeStore(exchange_path).exchange_id
+        if include_resolved:
+            return self.db.fetchall("""
+                SELECT * FROM sync_conflicts WHERE exchange_id = ?
+                ORDER BY sequence DESC
+            """, (exchange_id,))
+        return self.db.fetchall("""
+            SELECT * FROM sync_conflicts WHERE exchange_id = ? AND status = 'open'
+            ORDER BY sequence DESC
+        """, (exchange_id,))
